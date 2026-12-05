@@ -1,0 +1,515 @@
+#!/usr/bin/env bash
+# =============================================================================
+# hsi-check — fwupd-style Host Security ID (HSI) from plain Linux interfaces
+# =============================================================================
+#
+# USAGE
+#   sudo ./hsi-check [--lenient] [--json] [-h]
+#     --lenient  treat UNKNOWN (could not be measured) as passing
+#     --json     machine-readable output
+#
+# -----------------------------------------------------------------------------
+# README: RUNNING INSIDE DISTROBOX
+# -----------------------------------------------------------------------------
+# The container shares the host's kernel, /sys and /dev, so it measures the
+# real hardware. It MUST be a rootful container (--root): in a default rootless
+# distrobox, "sudo" is only root inside a user namespace, and the kernel refuses
+# MSR reads, full PCI config space, the TPM event log and /dev/mtd*. You would
+# get a misleadingly low score full of UNKNOWNs.
+#
+# 1. Prepare the host (once per boot; containers cannot load kernel modules):
+#
+#      sudo modprobe msr             # /dev/cpu/*/msr  (DCI, TME, AMD SMM lock)
+#      sudo modprobe spi-intel-pci   # /dev/mtdX, Intel only (Spi.Descriptor);
+#                                    # read-only unless writeable=1 is passed
+#
+#    To load them automatically at every boot:
+#
+#      echo msr           | sudo tee    /etc/modules-load.d/hsi-check.conf
+#      echo spi-intel-pci | sudo tee -a /etc/modules-load.d/hsi-check.conf
+#
+# 2. Create a rootful container:
+#
+#      distrobox create --root --name hsi --image registry.fedoraproject.org/fedora:latest
+#
+#    The first "enter" asks you to set a password for your user inside the
+#    container; that is what sudo will ask for in there.
+#
+# 3. Install the optional tools inside it:
+#
+#      distrobox enter --root hsi -- sudo dnf install -y pciutils tpm2-tools util-linux
+#
+#    (Debian/Ubuntu image: sudo apt install -y pciutils tpm2-tools util-linux)
+#
+#      pciutils    lspci, for diagnosing hidden SPI controllers
+#      tpm2-tools  tpm2_eventlog, for Tpm.ReconstructionPcr0
+#      util-linux  lsblk/findmnt, for Kernel.Swap
+#    msr-tools is NOT needed: MSRs are read directly from /dev/cpu/0/msr.
+#
+# 4. Run it:
+#
+#      distrobox enter --root hsi -- sudo ./hsi-check
+#
+# SANITY CHECK: if most checks come back UNKNOWN, you are probably in a rootless
+# container. Run "distrobox list" and use the one created with --root.
+#
+# ALTERNATIVE: the script also runs directly on the host, including immutable
+# distros (Silverblue, Kinoite, Bazzite...). It only needs bash and coreutils;
+# the tools above just enable a few extra checks.
+#
+# Limitations: Mei.KeyManifest is not implemented (needs ME protocol ioctls).
+# Uefi.MemoryProtection needs shim >= 16.0. Bios.RollbackProtection is reported
+# only on Lenovo/Dell. Results inside a VM are not meaningful.
+# =============================================================================
+set -uo pipefail
+
+LENIENT=0; JSON=0
+for a in "$@"; do
+  case $a in
+    --lenient) LENIENT=1 ;;
+    --json) JSON=1 ;;
+    -h|--help) sed -n '2,9p' "$0"; exit 0 ;;
+    *) echo "unknown option: $a" >&2; exit 2 ;;
+  esac
+done
+[[ $EUID -eq 0 ]] || { echo "hsi-check must run as root" >&2; exit 1; }
+
+# ---------------------------------------------------------------------------
+# Attribute -> HSI level. R = runtime attribute (adds the "!" suffix on failure).
+# Adjust here if you want to track a different fwupd spec revision.
+# ---------------------------------------------------------------------------
+declare -A LEVEL=(
+  [Uefi.SecureBoot]=1 [Uefi.Pk]=1 [Uefi.BootserviceVars]=1
+  [Tpm.Version20]=1 [Tpm.EmptyPcr]=1
+  [Spi.Bioswe]=1 [Spi.Ble]=1 [Spi.SmmBwp]=1
+  [Mei.ManufacturingMode]=1 [Mei.OverrideStrap]=1
+  [PlatformDebugEnabled]=1 [Amd.PlatformFused]=1 [Amd.SpiWriteProtection]=1
+  [Tpm.ReconstructionPcr0]=2 [Iommu]=2 [PlatformDebugLocked]=2
+  [IntelBootguard.Enabled]=2 [IntelBootguard.Verified]=2
+  [IntelBootguard.Acm]=2 [IntelBootguard.Otp]=2
+  [IntelBootguard.Policy]=3 [PrebootDma]=3 [Kernel.SuspendToRam]=3
+  [Kernel.SuspendToIdle]=3 [IntelCet.Enabled]=3 [Amd.SpiReplayProtection]=3
+  [EncryptedRam]=4 [IntelSmap]=4 [Amd.RollbackProtection]=4
+  [Kernel.Lockdown]=R [Kernel.Tainted]=R [Kernel.Swap]=R [IntelCet.Active]=R
+  [Spi.Descriptor]=1
+    [SupportedCpu]=1 [IntelGds]=1 [Amd.SmmLocked]=1 [Bios.CapsuleUpdates]=1
+      [Uefi.MemoryProtection]=3
+        [Bios.RollbackProtection]=2
+)
+
+RES=()                                   # entries: id|STATUS|detail
+add()     { RES+=("$1|$2|${3//|//}"); }
+has()     { command -v "$1" >/dev/null 2>&1; }
+bit()     { echo $(( ($1 >> $2) & 1 )); }
+cpuflag() { grep -m1 '^flags' /proc/cpuinfo | grep -qw -- "$1"; }
+klog()    { dmesg 2>/dev/null || journalctl -k -b --no-pager 2>/dev/null; }
+msr() {
+  has rdmsr || return 1
+  [[ -e /dev/cpu/0/msr ]] || modprobe msr 2>/dev/null
+  local v; v=$(rdmsr -p0 -c "$1" 2>/dev/null) || return 1
+  [[ -n $v ]] && echo "$v"
+}
+
+case $(awk -F': ' '/^vendor_id/{print $2; exit}' /proc/cpuinfo) in
+  GenuineIntel) CPU=intel ;;
+  AuthenticAMD) CPU=amd ;;
+  *)            CPU=other ;;
+esac
+
+# ---------------------------------------------------------------------------
+# UEFI
+# ---------------------------------------------------------------------------
+EFI=/sys/firmware/efi/efivars
+GUID=8be4df61-93ca-11d2-aa0d-00e098032b8c
+if [[ -d $EFI ]]; then
+  sb=$(od -An -tu1 -j4 -N1 "$EFI/SecureBoot-$GUID" 2>/dev/null | tr -d ' ')
+  sm=$(od -An -tu1 -j4 -N1 "$EFI/SetupMode-$GUID"  2>/dev/null | tr -d ' ')
+  case $sb in
+    1) add Uefi.SecureBoot PASS "enabled" ;;
+    0) add Uefi.SecureBoot FAIL "disabled${sm:+ (SetupMode=$sm)}" ;;
+    *) add Uefi.SecureBoot UNKNOWN "SecureBoot variable not readable" ;;
+  esac
+
+  pk="$EFI/PK-$GUID"
+  if [[ ! -r $pk ]] || (( $(stat -c %s "$pk") <= 4 )); then
+    add Uefi.Pk FAIL "no Platform Key enrolled"
+  elif tr -c '[:print:]' '\n' < "$pk" | grep -qiE 'DO NOT (TRUST|SHIP)|test ?(pk|key)'; then
+    add Uefi.Pk FAIL "PK is a vendor test/sample key (PKfail)"
+  else
+    add Uefi.Pk PASS "valid PK enrolled"
+  fi
+
+  bad=()
+  for f in "$EFI"/*; do
+    attr=$(od -An -tu4 -N4 "$f" 2>/dev/null | tr -d ' ')
+    [[ -n $attr ]] || continue
+    (( attr & 4 )) || bad+=("${f##*/}")      # EFI_VARIABLE_RUNTIME_ACCESS missing
+  done
+  if (( ${#bad[@]} )); then
+    add Uefi.BootserviceVars FAIL "boot-service-only vars visible at runtime: ${bad[*]:0:3}"
+  else
+    add Uefi.BootserviceVars PASS "no boot-service-only variables exposed"
+  fi
+  # Uefi.MemoryProtection — flags exported by shim >= 16.0
+f=/sys/firmware/efi/mok-variables/HSIStatus
+if [[ -r $f ]]; then
+  declare -A MP=()
+  while read -r k v _; do
+    [[ $v == [01] ]] && MP[$k]=$v
+  done < <(tr ':=' '  ' < "$f")
+
+  bad=(); missing=()
+  for k in heap-is-executable stack-is-executable ro-sections-are-writable; do
+    [[ ${MP[$k]:-} == 1 ]] && bad+=("$k")
+  done
+  for k in shim-has-nx-compat-set has-memory-attribute-protocol; do
+    [[ ${MP[$k]:-} == 1 ]] || missing+=("$k")
+  done
+
+  if   (( ${#bad[@]} ));     then add Uefi.MemoryProtection FAIL "not locked: ${bad[*]}"
+  elif (( ${#missing[@]} )); then add Uefi.MemoryProtection FAIL "not enabled: missing ${missing[*]}"
+  else add Uefi.MemoryProtection PASS "NX enforced, memory attribute protocol present"
+  fi
+elif [[ -d /sys/firmware/efi ]]; then
+  add Uefi.MemoryProtection UNKNOWN "no HSIStatus (shim < 16.0, or not booted via shim)"
+fi
+else
+  add Uefi.SecureBoot FAIL "system booted in legacy/CSM mode"
+  add Uefi.Pk FAIL "system booted in legacy/CSM mode"
+fi
+
+# ---------------------------------------------------------------------------
+# TPM
+# ---------------------------------------------------------------------------
+T=/sys/class/tpm/tpm0
+pcr() {
+  local f=$T/pcr-sha256/$1
+  if [[ -r $f ]]; then tr 'A-F' 'a-f' < "$f"
+  elif has tpm2_pcrread; then tpm2_pcrread "sha256:$1" 2>/dev/null | awk -F'0x' '/0x/{print tolower($2)}'
+  fi
+}
+if [[ -d $T ]]; then
+  ver=$(cat "$T/tpm_version_major" 2>/dev/null)
+  if   [[ $ver == 2 ]]; then add Tpm.Version20 PASS "TPM 2.0"
+  elif [[ $ver == 1 || -e $T/caps ]]; then add Tpm.Version20 FAIL "TPM 1.2 only"
+  else add Tpm.Version20 UNKNOWN "TPM present, version not readable"; fi
+
+  empty=(); unread=0
+  for i in 0 1 2 3 4 5 6 7; do
+    v=$(pcr "$i")
+    if   [[ -z $v ]]; then unread=1
+    elif [[ $v =~ ^0+$ || $v =~ ^f+$ ]]; then empty+=("$i"); fi
+  done
+  if   (( ${#empty[@]} )); then add Tpm.EmptyPcr FAIL "empty SHA-256 PCRs: ${empty[*]}"
+  elif (( unread ));       then add Tpm.EmptyPcr UNKNOWN "SHA-256 PCRs not readable (kernel < 5.12 and no tpm2-tools?)"
+  else add Tpm.EmptyPcr PASS "PCR0-7 populated"; fi
+
+  log=/sys/kernel/security/tpm0/binary_bios_measurements
+  if has tpm2_eventlog && [[ -r $log ]]; then
+    calc=$(tpm2_eventlog "$log" 2>/dev/null | awk '
+      /^pcrs:/{p=1; next}
+      p && /^ *sha256:/{s=1; next}
+      s && /^ *[a-z0-9]+:$/{exit}
+      s && $1=="0"{print $3; exit}')
+    calc=$(tr 'A-F' 'a-f' <<<"${calc#0x}")
+    live=$(pcr 0)
+    if [[ -z $calc || -z $live ]]; then add Tpm.ReconstructionPcr0 UNKNOWN "could not replay event log"
+    elif [[ $calc == "$live" ]]; then add Tpm.ReconstructionPcr0 PASS "event log replays to PCR0"
+    else add Tpm.ReconstructionPcr0 FAIL "event log does not match PCR0"; fi
+  else
+    add Tpm.ReconstructionPcr0 UNKNOWN "needs tpm2_eventlog and a readable event log"
+  fi
+else
+  add Tpm.Version20 FAIL "no TPM device found"
+  add Tpm.EmptyPcr FAIL "no TPM device found"
+  add Tpm.ReconstructionPcr0 FAIL "no TPM device found"
+fi
+
+# ---------------------------------------------------------------------------
+# Intel platform
+# ---------------------------------------------------------------------------
+if [[ $CPU == intel ]]; then
+  # SPI BIOS_CNTL (SPI controller 00:1f.5 on PCH 100+, LPC/eSPI 00:1f.0 otherwise), offset 0xDC
+  bc=""; spidev=""
+  if has setpci; then
+    for dev in 00:1f.5 00:1f.0; do
+      id=$(setpci -s "$dev" 0x00.l 2>/dev/null)
+      if [[ -n $id && $id != ffffffff ]]; then
+        bc=$((16#$(setpci -s "$dev" 0xdc.b))); spidev=$dev; break
+      fi
+    done
+  fi
+  if [[ -n $bc ]]; then
+    (( $(bit "$bc" 0) == 0 )) && add Spi.Bioswe PASS "BIOSWE clear ($spidev)"  || add Spi.Bioswe FAIL "BIOS region writable (BIOSWE=1)"
+    (( $(bit "$bc" 1) == 1 )) && add Spi.Ble PASS "BLE set"                    || add Spi.Ble FAIL "BIOS lock enable not set"
+    (( $(bit "$bc" 5) == 1 )) && add Spi.SmmBwp PASS "SMM_BWP set"             || add Spi.SmmBwp FAIL "SMM BIOS write protect not set"
+  else
+    for a in Spi.Bioswe Spi.Ble Spi.SmmBwp; do
+      add "$a" UNKNOWN "BIOS_CNTL not readable (no setpci, or SPI device hidden)"
+    done
+  fi
+
+  # CSME status registers via mei_me
+  M=/sys/class/mei/mei0
+  if [[ -r $M/fw_status ]]; then
+    mapfile -t H < "$M/fw_status"
+    h1=$((16#${H[0]//[^0-9A-Fa-f]/}))
+    fwv=$(head -1 "$M/fw_ver" 2>/dev/null); fwv=${fwv#*:}; major=${fwv%%.*}
+    (( $(bit "$h1" 4) == 0 )) && add Mei.ManufacturingMode PASS "locked (CSME $fwv)" \
+                              || add Mei.ManufacturingMode FAIL "CSME in manufacturing mode"
+    opmode=$(( (h1 >> 16) & 0xf ))
+    (( opmode == 4 || opmode == 5 )) && add Mei.OverrideStrap FAIL "security override active (mode $opmode)" \
+                                     || add Mei.OverrideStrap PASS "no override (mode $opmode)"
+
+    if (( ${#H[@]} >= 6 )) && [[ ${major:-0} =~ ^[0-9]+$ ]] && (( major >= 11 )); then
+      h6=$((16#${H[5]//[^0-9A-Fa-f]/}))
+      (( $(bit "$h6" 28) == 0 )) && add IntelBootguard.Enabled PASS "enabled" || add IntelBootguard.Enabled FAIL "disabled"
+      (( $(bit "$h6" 9)  == 1 )) && add IntelBootguard.Verified PASS "verified boot" || add IntelBootguard.Verified FAIL "verified boot off"
+      (( $(bit "$h6" 0)  == 1 )) && add IntelBootguard.Acm PASS "ACM enforced" || add IntelBootguard.Acm FAIL "ACM not forced"
+      (( $(bit "$h6" 30) == 1 )) && add IntelBootguard.Otp PASS "FPF/OTP locked" || add IntelBootguard.Otp FAIL "FPFs not locked"
+      (( ((h6 >> 6) & 3) == 3 )) && add IntelBootguard.Policy PASS "immediate shutdown on failure" \
+                                 || add IntelBootguard.Policy FAIL "error policy $(((h6 >> 6) & 3)) (not shutdown)"
+    else
+      for a in Enabled Verified Acm Otp Policy; do
+        add "IntelBootguard.$a" UNKNOWN "HFSTS6 unavailable (CSME < 11?)"
+      done
+    fi
+  else
+    for a in Mei.ManufacturingMode Mei.OverrideStrap IntelBootguard.Enabled IntelBootguard.Verified \
+             IntelBootguard.Acm IntelBootguard.Otp IntelBootguard.Policy; do
+      add "$a" UNKNOWN "mei_me not loaded / no /sys/class/mei/mei0"
+    done
+  fi
+
+  # Direct Connect Interface: IA32_DEBUG_INTERFACE (0xC80)
+  if d=$(msr 0xc80); then
+    (( $(bit "$d" 0)  == 0 )) && add PlatformDebugEnabled PASS "DCI disabled" || add PlatformDebugEnabled FAIL "DCI debug enabled"
+    (( $(bit "$d" 30) == 1 )) && add PlatformDebugLocked PASS "debug interface locked" || add PlatformDebugLocked FAIL "debug interface unlocked"
+  else
+    add PlatformDebugEnabled NA "IA32_DEBUG_INTERFACE not supported/readable"
+    add PlatformDebugLocked  NA "IA32_DEBUG_INTERFACE not supported/readable"
+  fi
+
+  # Total Memory Encryption: IA32_TME_ACTIVATE (0x982) bit0 lock, bit1 enable
+  if t=$(msr 0x982); then
+    (( $(bit "$t" 1) && $(bit "$t" 0) )) && add EncryptedRam PASS "TME enabled and locked" \
+                                         || add EncryptedRam FAIL "TME not enabled/locked"
+  elif cpuflag tme; then add EncryptedRam UNKNOWN "TME supported but MSR unreadable (install msr-tools)"
+  else add EncryptedRam FAIL "CPU has no TME"; fi
+
+  cpuflag smap && add IntelSmap PASS "SMAP supported" || add IntelSmap FAIL "no SMAP"
+
+  if cpuflag ibt || cpuflag user_shstk || cpuflag shstk; then
+    add IntelCet.Enabled PASS "CET supported"
+    klog | grep -q 'Indirect Branch Tracking enabled' \
+      && add IntelCet.Active PASS "kernel IBT active" || add IntelCet.Active FAIL "kernel IBT not active"
+  else
+    add IntelCet.Enabled FAIL "CPU/firmware does not expose CET"
+  fi
+  # Spi.Descriptor: parse the flash descriptor through the read-only spi-intel MTD device
+  mtd=$(awk -F: '/"BIOS"/{print $1; exit}' /proc/mtd 2>/dev/null)
+  if [[ -n $mtd && -r /dev/$mtd ]]; then
+    rd32() { dd if="/dev/$mtd" bs=4 count=1 skip=$(( $1 / 4 )) 2>/dev/null | od -An -tu4 | tr -d ' '; }
+    if [[ $(rd32 0x10) == $((0x0FF0A55A)) ]]; then
+      flmap0=$(rd32 0x14); flmap1=$(rd32 0x18)
+      fcba=$(( (flmap0 & 0xff) << 4 ))        # component section
+      fmba=$(( (flmap1 & 0xff) << 4 ))        # master section
+      flcomp=$(rd32 "$fcba"); flmstr1=$(rd32 "$fmba")
+      # IFD version: read-clock field 20 MHz => v1 (pre-Skylake), otherwise v2
+      if (( ((flcomp >> 17) & 7) == 0 )); then ifd=1; wbit=24; else ifd=2; wbit=20; fi
+      if (( (flmstr1 >> wbit) & 1 )); then
+        add Spi.Descriptor FAIL "host can write descriptor region (IFDv$ifd, FLMSTR1=$(printf 0x%08x "$flmstr1"))"
+      else
+        add Spi.Descriptor PASS "descriptor read-only to host (IFDv$ifd)"
+      fi
+    else
+      add Spi.Descriptor UNKNOWN "no descriptor signature in /dev/$mtd"
+    fi
+  else
+    add Spi.Descriptor UNKNOWN "spi-intel MTD unavailable (modprobe spi-intel-pci on host)"
+  fi
+  fi
+
+# ---------------------------------------------------------------------------
+# AMD platform (PSP security attributes via ccp driver, kernel >= 6.2)
+# ---------------------------------------------------------------------------
+if [[ $CPU == amd ]]; then
+  P=""
+  for d in /sys/bus/pci/drivers/ccp/*/; do [[ -r ${d}fused_part ]] && { P=$d; break; }; done
+  psp() { [[ -n $P ]] && cat "$P$1" 2>/dev/null; }
+  chk() {  # id attr passmsg failmsg
+    local v; v=$(psp "$2")
+    if   [[ -z $v ]]; then add "$1" UNKNOWN "PSP attribute $2 unavailable (ccp driver / kernel >= 6.2)"
+    elif [[ $v == 1 ]]; then add "$1" PASS "$3"
+    else add "$1" FAIL "$4"; fi
+  }
+  chk Amd.PlatformFused      fused_part           "part fused for production" "unfused/engineering part"
+  chk PlatformDebugLocked    debug_lock_on        "debug locked"              "debug unlocked"
+  chk Amd.SpiWriteProtection rom_armor_enforced   "ROM Armor enforced"         "ROM Armor not enforced"
+  chk Amd.RollbackProtection anti_rollback_status "anti-rollback enabled"     "anti-rollback disabled"
+  if [[ $(psp rpmc_production_enabled) == 1 && $(psp rpmc_spirom_available) == 1 ]]; then
+    add Amd.SpiReplayProtection PASS "RPMC enabled"
+  elif [[ -z $P ]]; then add Amd.SpiReplayProtection UNKNOWN "PSP attributes unavailable"
+  else add Amd.SpiReplayProtection FAIL "RPMC not enabled"; fi
+
+  if [[ $(psp tsme_status) == 1 ]]; then add EncryptedRam PASS "TSME active"
+  elif klog | grep -q 'Memory Encryption Features active: AMD SME'; then add EncryptedRam PASS "SME active"
+  elif s=$(msr 0xc0010010) && (( $(bit "$s" 23) )); then add EncryptedRam PASS "SME enabled (SYSCFG)"
+  else add EncryptedRam FAIL "neither TSME nor SME active"; fi
+fi
+
+# ---------------------------------------------------------------------------
+# Extra attributes
+# ---------------------------------------------------------------------------
+if [[ $CPU == other ]]; then add SupportedCpu FAIL "unsupported CPU vendor"
+else add SupportedCpu PASS "$CPU"; fi
+
+cpuflag hypervisor && add SupportedCpu FAIL "running under a hypervisor: firmware results are not meaningful"
+
+if [[ $CPU == intel ]]; then
+  g=$(cat /sys/devices/system/cpu/vulnerabilities/gather_data_sampling 2>/dev/null)
+  case $g in
+    "")                     add IntelGds UNKNOWN "kernel does not report GDS status" ;;
+    "Not affected")         add IntelGds PASS "not affected" ;;
+    "Mitigation: Microcode"*) add IntelGds PASS "$g" ;;
+    *)                      add IntelGds FAIL "$g" ;;
+  esac
+fi
+
+if [[ $CPU == amd ]]; then
+  if h=$(msr 0xc0010015); then
+    (( $(bit "$h" 0) )) && add Amd.SmmLocked PASS "HWCR.SmmLock set" || add Amd.SmmLocked FAIL "SMM not locked"
+  else
+    add Amd.SmmLocked UNKNOWN "HWCR MSR not readable"
+  fi
+fi
+
+if [[ -d /sys/firmware/efi/esrt/entries ]] && compgen -G '/sys/firmware/efi/esrt/entries/*' >/dev/null; then
+  add Bios.CapsuleUpdates PASS "$(ls /sys/firmware/efi/esrt/entries | wc -l) ESRT entries"
+elif [[ -d /sys/firmware/efi ]]; then
+  add Bios.CapsuleUpdates FAIL "no ESRT: firmware does not advertise capsule updates"
+else
+  add Bios.CapsuleUpdates FAIL "legacy BIOS boot"
+fi
+
+# ---------------------------------------------------------------------------
+# Generic: IOMMU, DMA, kernel
+# ---------------------------------------------------------------------------
+n=$(ls /sys/class/iommu 2>/dev/null | wc -l)
+(( n > 0 )) && add Iommu PASS "$n IOMMU unit(s)" || add Iommu FAIL "IOMMU disabled or not present"
+
+if [[ $CPU == intel ]]; then
+  f=/sys/firmware/acpi/tables/DMAR
+  if [[ -r $f ]]; then
+    fl=$(od -An -tu1 -j37 -N1 "$f" | tr -d ' ')
+    (( fl & 4 )) && add PrebootDma PASS "DMAR DMA_CTRL_PLATFORM_OPT_IN set" || add PrebootDma FAIL "firmware does not opt in to pre-boot DMA protection"
+  else add PrebootDma FAIL "no DMAR table (VT-d disabled?)"; fi
+elif [[ $CPU == amd ]]; then
+  f=/sys/firmware/acpi/tables/IVRS
+  if [[ -r $f ]]; then
+    iv=$(od -An -tu4 -j36 -N4 "$f" | tr -d ' ')
+    (( iv & 2 )) && add PrebootDma PASS "IVRS DMA remap support set" || add PrebootDma FAIL "IVRS does not advertise pre-boot DMA remap"
+  else add PrebootDma FAIL "no IVRS table (IOMMU disabled?)"; fi
+fi
+
+lk=$(grep -o '\[[a-z]*\]' /sys/kernel/security/lockdown 2>/dev/null | tr -d '[]')
+case $lk in
+  "")   add Kernel.Lockdown UNKNOWN "lockdown LSM not available" ;;
+  none) add Kernel.Lockdown FAIL "lockdown = none" ;;
+  *)    add Kernel.Lockdown PASS "lockdown = $lk" ;;
+esac
+
+t=$(cat /proc/sys/kernel/tainted 2>/dev/null)
+[[ $t == 0 ]] && add Kernel.Tainted PASS "not tainted" || add Kernel.Tainted FAIL "taint mask ${t:-?}"
+
+swap_ok=1; sd=()
+while read -r dev type _; do
+  [[ $dev == Filename ]] && continue
+  if [[ $dev == /dev/zram* ]]; then sd+=("${dev##*/}:zram"); continue; fi
+  blk=$dev
+  [[ $type == file ]] && { blk=$(findmnt -no SOURCE -T "$dev" 2>/dev/null); blk=${blk%%\[*}; }
+  if lsblk -sno TYPE "$blk" 2>/dev/null | grep -qx crypt; then sd+=("${dev##*/}:encrypted")
+  else swap_ok=0; sd+=("${dev##*/}:PLAINTEXT"); fi
+done < /proc/swaps
+if   (( ${#sd[@]} == 0 )); then add Kernel.Swap PASS "no swap"
+elif (( swap_ok ));        then add Kernel.Swap PASS "${sd[*]}"
+else add Kernel.Swap FAIL "${sd[*]}"; fi
+
+cur=$(grep -o '\[[a-z0-9]*\]' /sys/power/mem_sleep 2>/dev/null | tr -d '[]')
+if [[ -z $cur ]]; then
+  add Kernel.SuspendToRam UNKNOWN "/sys/power/mem_sleep unavailable"
+  add Kernel.SuspendToIdle UNKNOWN "/sys/power/mem_sleep unavailable"
+else
+  [[ $cur == deep ]]   && add Kernel.SuspendToRam FAIL "S3 (deep) is the default" || add Kernel.SuspendToRam PASS "S3 not default ($cur)"
+  [[ $cur == s2idle ]] && add Kernel.SuspendToIdle PASS "s2idle is the default"   || add Kernel.SuspendToIdle FAIL "default is $cur"
+fi
+
+# Bios.RollbackProtection — OEM BIOS setting via firmware-attributes (Lenovo think-lmi, Dell dell-wmi-sysman)
+rb_name=""; rb_val=""
+for d in /sys/class/firmware-attributes/*/attributes; do
+  [[ -d $d ]] || continue
+  for name in SecureRollBackPrevention AllowBiosDowngrade; do
+    f=$d/$name/current_value
+    if [[ -r $f ]]; then rb_name=$name; rb_val=$(<"$f"); break 2; fi
+  done
+done
+case $rb_name:$rb_val in
+  SecureRollBackPrevention:Enable*) add Bios.RollbackProtection PASS "Lenovo: rollback prevention enabled" ;;
+  SecureRollBackPrevention:*)       add Bios.RollbackProtection FAIL "Lenovo: rollback prevention = $rb_val" ;;
+  AllowBiosDowngrade:Disable*)      add Bios.RollbackProtection PASS "Dell: BIOS downgrade blocked" ;;
+  AllowBiosDowngrade:*)             add Bios.RollbackProtection FAIL "Dell: BIOS downgrade allowed ($rb_val)" ;;
+  *)                                add Bios.RollbackProtection NA "no OEM rollback setting exposed" ;;
+esac
+
+# ---------------------------------------------------------------------------
+# Score
+# ---------------------------------------------------------------------------
+hsi=0
+for l in 1 2 3 4; do
+  ok=1
+  for e in "${RES[@]}"; do
+    IFS='|' read -r id st _ <<<"$e"
+    [[ ${LEVEL[$id]} == "$l" ]] || continue
+    case $st in FAIL) ok=0 ;; UNKNOWN) (( LENIENT )) || ok=0 ;; esac
+  done
+  (( ok )) || break
+  hsi=$l
+done
+suffix=""
+for e in "${RES[@]}"; do
+  IFS='|' read -r id st _ <<<"$e"
+  [[ ${LEVEL[$id]} == R && $st == FAIL ]] && suffix="!"
+done
+
+# ---------------------------------------------------------------------------
+# Output
+# ---------------------------------------------------------------------------
+if (( JSON )); then
+  printf '{"hsi":"HSI:%s%s","level":%s,"runtime_issues":%s,"cpu":"%s","attributes":[' \
+    "$hsi" "$suffix" "$hsi" "$([[ -n $suffix ]] && echo true || echo false)" "$CPU"
+  sep=""
+  for e in "${RES[@]}"; do
+    IFS='|' read -r id st det <<<"$e"
+    det=${det//\\/\\\\}; det=${det//\"/\\\"}
+    printf '%s{"id":"org.fwupd.hsi.%s","level":"%s","status":"%s","detail":"%s"}' \
+      "$sep" "$id" "${LEVEL[$id]}" "$st" "$det"
+    sep=","
+  done
+  echo ']}'
+  exit 0
+fi
+
+if [[ -t 1 ]]; then cG=$'\e[32m'; cR=$'\e[31m'; cY=$'\e[33m'; cD=$'\e[2m'; cB=$'\e[1m'; cN=$'\e[0m'
+else cG=; cR=; cY=; cD=; cB=; cN=; fi
+
+for l in 1 2 3 4 R; do
+  [[ $l == R ]] && echo "${cB}Runtime${cN}" || echo "${cB}HSI-$l${cN}"
+  for e in "${RES[@]}"; do
+    IFS='|' read -r id st det <<<"$e"
+    [[ ${LEVEL[$id]} == "$l" ]] || continue
+    case $st in PASS) c=$cG ;; FAIL) c=$cR ;; UNKNOWN) c=$cY ;; *) c=$cD ;; esac
+    printf '  %s%-8s%s %-28s %s%s%s\n' "$c" "$st" "$cN" "$id" "$cD" "$det" "$cN"
+  done
+done
+echo
+echo "${cB}Host Security ID: HSI:${hsi}${suffix}${cN}  (cpu: $CPU$( (( LENIENT )) && echo ', lenient'))"
